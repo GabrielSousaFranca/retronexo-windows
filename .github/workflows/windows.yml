@@ -1,0 +1,139 @@
+name: RetroNexo para Windows
+ 
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "projeto.zip"
+      - ".github/workflows/windows.yml"
+ 
+permissions:
+  contents: read
+ 
+concurrency:
+  group: windows
+  cancel-in-progress: true
+ 
+jobs:
+  montar:
+    name: Montar o instalador
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+ 
+      - name: Abrir o projeto
+        run: |
+          unzip -q projeto.zip -d projeto
+          tar xJf projeto/partes.tar.xz -C projeto
+ 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+ 
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+ 
+      - name: Preparar as ferramentas
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends nsis gcc-mingw-w64-x86-64
+ 
+      - name: Criar o instalador
+        id: montagem
+        shell: bash
+        env:
+          # Guardado em Settings, Secrets and variables, Actions. Nunca aparece no repositório.
+          CADASTRO: ${{ secrets.GOOGLE_PC }}
+        run: |
+          set -o pipefail
+          export GOOGLE_PASTA="$RUNNER_TEMP/google"
+          mkdir -p "$GOOGLE_PASTA"
+          if [ -n "$CADASTRO" ]; then
+            printf '%s' "$CADASTRO" > "$GOOGLE_PASTA/client_secret.json"
+            python3 -c 'import json,sys; print("::add-mask::" + json.load(open(sys.argv[1]))["installed"]["client_secret"])' "$GOOGLE_PASTA/client_secret.json" ||
+              { echo "error: o segredo GOOGLE_PC precisa ter o texto inteiro do arquivo do Google" | tee montagem.txt; exit 1; }
+          else
+            echo "::warning::O segredo GOOGLE_PC não foi criado. O login com o Google fica desligado nesta cópia."
+          fi
+          unset CADASTRO
+          bash projeto/ferramentas/montar.sh 2>&1 | tee montagem.txt
+ 
+      - name: Guardar o instalador
+        uses: actions/upload-artifact@v4
+        with:
+          name: RetroNexo-Windows
+          path: projeto/saida/RetroNexo-Instalar.exe
+          compression-level: 0
+ 
+      - name: Resumo
+        if: always()
+        run: |
+          {
+            if [ -f projeto/saida/RetroNexo-Instalar.exe ]; then
+              echo "## O instalador ficou pronto"
+              echo "Baixe **RetroNexo-Windows** no fim desta página."
+              grep -h 'Google' montagem.txt | tail -1 || true
+            else
+              echo "## Não deu certo"
+              echo "Copie o texto abaixo para o Claude."
+              echo '```'
+              grep -E '^e: |error|FAILED|What went wrong|rror:' montagem.txt | head -40 || true
+              tail -30 montagem.txt || true
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+ 
+  testar:
+    name: Testar em um Windows de verdade
+    needs: montar
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: RetroNexo-Windows
+ 
+      - name: Instalar e abrir
+        id: teste
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Start-Process .\RetroNexo-Instalar.exe -ArgumentList '/S' -Wait
+          $programa = "$env:LOCALAPPDATA\Programs\RetroNexo\RetroNexo.exe"
+          if (-not (Test-Path $programa)) { throw "O instalador não colocou o programa no lugar." }
+          $dados = "$pwd\dados"; $fotos = "$pwd\teste"
+          New-Item -ItemType Directory -Force $dados, $fotos | Out-Null
+          $aberto = Start-Process $programa -ArgumentList '--teste', $dados, $fotos -PassThru
+          if (-not $aberto.WaitForExit(600000)) { $aberto.Kill(); "FALHOU  o programa não terminou o teste" | Add-Content "$fotos\relatorio.txt" }
+          $erros = "$dados\Privado\erros.txt"
+          if (Test-Path $erros) { Copy-Item $erros $fotos }
+          Get-ChildItem "$env:LOCALAPPDATA\Programs\RetroNexo" -Recurse -Filter 'hs_err*' | Copy-Item -Destination $fotos
+          Get-Content "$fotos\relatorio.txt" -Encoding utf8
+          if (-not (Select-String -Path "$fotos\relatorio.txt" -Pattern 'TUDO CERTO' -Quiet)) { exit 1 }
+ 
+      - name: Guardar as fotos do teste
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Teste
+          path: teste
+          if-no-files-found: ignore
+ 
+      - name: Resumo
+        if: always()
+        shell: bash
+        run: |
+          {
+            if [ "${{ steps.teste.outcome }}" = "success" ]; then
+              echo "## O teste no Windows passou"
+            else
+              echo "## O teste no Windows encontrou problemas"
+              echo "O instalador existe mesmo assim. Mande para o Claude o arquivo **Teste**, no fim desta página, ou copie o texto abaixo."
+            fi
+            echo '```'
+            cat teste/relatorio.txt 2>/dev/null || echo "O programa não chegou a abrir."
+            head -40 teste/erros.txt 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+ 
